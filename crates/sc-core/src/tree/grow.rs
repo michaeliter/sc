@@ -233,7 +233,7 @@ impl Weights<'_> {
         self.w.map_or(1.0, |w| w[sample])
     }
 
-    fn sum(&self, samples: &[usize]) -> f64 {
+    pub(crate) fn sum(&self, samples: &[usize]) -> f64 {
         match self.w {
             None => samples.len() as f64,
             Some(w) => samples.iter().map(|&s| w[s]).sum(),
