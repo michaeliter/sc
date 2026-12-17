@@ -25,6 +25,7 @@ mod model;
 mod params;
 mod splitter;
 
+pub(crate) use grow::grow_rows;
 pub use grow::{grow, grow_weighted};
 pub use model::{Task, Tree};
 pub use params::{Criterion, MaxFeatures, MinSamples, TreeParams};

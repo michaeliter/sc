@@ -13,7 +13,7 @@
 use crate::data::{FeatureMatrix, Targets};
 use crate::exec::try_indexed_map;
 use crate::rng::DetRng;
-use crate::tree::{grow_weighted, Task, Tree};
+use crate::tree::{grow_rows, grow_weighted, Task, Tree};
 use crate::{Error, Result};
 
 use super::model::RandomForest;
@@ -108,9 +108,9 @@ pub(crate) fn balanced_sample_weights(y: &Targets) -> Option<Vec<f64>> {
 
 /// Grow tree `i`: draw its bootstrap sample and grow it, both from one per-tree
 /// [`DetRng`]. Pure in its inputs (no shared mutable state), which is what makes
-/// [`RandomForest::fit`] thread-count invariant. `weights` (one per row of `x`)
-/// follow their rows into the bootstrap sample, as sklearn multiplies them by
-/// the draw counts.
+/// [`RandomForest::fit`] thread-count invariant. As sklearn does, the tree
+/// grows on the rows drawn at least once, each weighted by its draw count
+/// times its weight in `weights` (one per row of `x`).
 fn build_tree(
     x: &FeatureMatrix,
     y: &Targets,
@@ -123,15 +123,19 @@ fn build_tree(
     let n = x.n_samples();
     let mut rng = DetRng::for_tree(master_seed, i as u64);
     let tree = if params.bootstrap {
-        // Draw n_boot row indices with replacement, then grow on that resample.
-        // The same rng subsequently drives grow's per-node feature subsampling.
-        let sample: Vec<usize> = (0..n_boot)
-            .map(|_| rng.uniform_u64(n as u64) as usize)
+        // Draw n_boot row indices with replacement; the same rng subsequently
+        // drives grow's per-node feature subsampling.
+        let mut counts = vec![0u32; n];
+        for _ in 0..n_boot {
+            counts[rng.uniform_u64(n as u64) as usize] += 1;
+        }
+        let rows: Vec<usize> = (0..n).filter(|&r| counts[r] > 0).collect();
+        let w: Vec<f64> = counts
+            .iter()
+            .enumerate()
+            .map(|(r, &c)| f64::from(c) * weights.map_or(1.0, |w| w[r]))
             .collect();
-        let xb = x.select_rows(&sample);
-        let yb = y.select(&sample);
-        let wb: Option<Vec<f64>> = weights.map(|w| sample.iter().map(|&s| w[s]).collect());
-        grow_weighted(&xb, &yb, wb.as_deref(), &params.tree, &mut rng)?
+        grow_rows(x, y, Some(&w), rows, &params.tree, &mut rng)?
     } else {
         // No resampling: grow on all rows in order (no RNG consumed for sampling).
         grow_weighted(x, y, weights, &params.tree, &mut rng)?
