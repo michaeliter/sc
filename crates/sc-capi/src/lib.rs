@@ -856,6 +856,14 @@ fn folds_from_ids(ids: &[i64], n_samples: usize) -> Result<CvFolds, ApiError> {
         .collect::<Result<_, _>>()
         .map_err(|_| invalid("cross_validate: a fold id is negative".into()))?;
     let k = ids.iter().max().map_or(0, |&m| m + 1);
+    // a fold id at or past n_samples leaves a fold empty; reject it before
+    // CvFolds allocates k buckets, which for a huge id aborts the process
+    if k > n_samples {
+        return Err(invalid(format!(
+            "cross_validate: fold id {} is not below the {n_samples} samples",
+            k - 1
+        )));
+    }
     Ok(CvFolds::from_fold_ids(&ids, k)?)
 }
 
