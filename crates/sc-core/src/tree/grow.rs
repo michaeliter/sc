@@ -81,6 +81,22 @@ pub fn grow_weighted(
             )));
         }
     }
+    grow_rows(x, y, sample_weight, (0..n).collect(), params, rng)
+}
+
+/// [`grow_weighted`] on `rows` (sorted ascending, unique) alone, as sklearn
+/// grows a tree on the samples of nonzero weight: a forest's bootstrap passes
+/// the drawn rows, weighted by their draw counts, and weight zero elsewhere.
+/// Every weight counts in the total. The weights are not checked.
+pub(crate) fn grow_rows(
+    x: &FeatureMatrix,
+    y: &Targets,
+    sample_weight: Option<&[f64]>,
+    rows: Vec<usize>,
+    params: &TreeParams,
+    rng: &mut DetRng,
+) -> Result<Tree> {
+    let n = x.n_samples();
     let target = match y {
         Targets::Categorical { codes, classes } => TargetData::Class {
             codes,
@@ -106,7 +122,7 @@ pub fn grow_weighted(
 
     let mut b = Builder::default();
     let mut stack = vec![Frame {
-        samples: (0..n).collect(),
+        samples: rows,
         depth: 0,
         parent: None,
     }];
