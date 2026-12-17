@@ -1119,6 +1119,12 @@ fn cross_validate_folds_matches_direct() {
             (&[0i64, 1, 0, 1][..], "fold ids for"),
             (&[0, 1, -1, 0, 1, 0, 1, 0][..], "negative"),
             (&[0, 2, 0, 2, 0, 2, 0, 2][..], "fold"),
+            // checked before the folds are bucketed: 2^40 empty folds would
+            // abort on allocation
+            (
+                &[0, 1, 0, 1, 0, 1, 0, 1 << 40][..],
+                "not below the 8 samples",
+            ),
         ] {
             let (status, result) = run(bad);
             assert_eq!(status, SC_ERR_INVALID_INPUT, "{bad:?}");
