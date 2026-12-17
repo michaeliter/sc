@@ -101,10 +101,11 @@ pub(crate) fn best_split(
 
     let mut best: Option<BestSplit> = None;
     let mut nonzero: Vec<(u32, f32)> = Vec::new();
+    let mut last_zero: Option<(u32, f32)> = None;
     let mut keys: Vec<u64> = Vec::new();
     let mut acc = Accumulator::new(totals);
     for &f in &features {
-        gather_nonzero(x, f, samples, &mut nonzero);
+        gather_nonzero(x, f, samples, &mut nonzero, &mut last_zero);
         if nonzero.is_empty() {
             continue; // all zero: constant
         }
@@ -155,21 +156,28 @@ pub(crate) fn best_split(
 
         scan.blocks(&keys[..n_negative], &mut acc, &mut boundary, &mut push);
         if nonzero.len() < n_t {
-            // The zero block. Its sign does not reach a threshold: a midpoint
-            // with a nonzero neighbour is the same for 0.0 and -0.0.
+            // The zero block. Its first value's sign never reaches a threshold
+            // (the midpoint with a nonzero neighbour is the same for 0.0 and
+            // -0.0), but its last one's can: midpoint falls back to it when
+            // the next value is +inf.
             if let Some(prev) = scan.prev {
                 boundary(&mut acc, scan.pushed, prev, 0.0);
             }
             let mut stored = nonzero.iter().map(|&(i, _)| i as usize).peekable();
+            let mut last = 0;
             for i in 0..n_t {
                 if stored.peek() == Some(&i) {
                     stored.next();
                 } else {
                     push(&mut acc, i);
+                    last = i;
                 }
             }
             scan.pushed += n_t - nonzero.len();
-            scan.prev = Some(0.0);
+            scan.prev = Some(match last_zero {
+                Some((i, v)) if i as usize == last => v,
+                _ => 0.0,
+            });
         }
         scan.blocks(&keys[n_negative..], &mut acc, &mut boundary, &mut push);
     }
@@ -211,16 +219,26 @@ impl Scan {
 
 /// `feature`'s stored entries among `samples` (sorted ascending, unique) that
 /// are nonzero as f32, as (position in `samples`, value), ascending by
-/// position, into `out`. A short node in a long column binary-searches the
+/// position, into `out`; the last stored entry that is zero as f32 (0.0 or
+/// -0.0) into `last_zero`. A short node in a long column binary-searches the
 /// column; otherwise the two are merged.
-fn gather_nonzero(x: &FeatureMatrix, feature: usize, samples: &[usize], out: &mut Vec<(u32, f32)>) {
+fn gather_nonzero(
+    x: &FeatureMatrix,
+    feature: usize,
+    samples: &[usize],
+    out: &mut Vec<(u32, f32)>,
+    last_zero: &mut Option<(u32, f32)>,
+) {
     out.clear();
+    *last_zero = None;
     let (rows, values) = x.column_parts(feature);
     let mut keep = |i: usize, v: f64| {
         let v = v as f32;
         assert!(!v.is_nan(), "finite feature values");
         if v != 0.0 {
             out.push((i as u32, v));
+        } else {
+            *last_zero = Some((i as u32, v));
         }
     };
     let log_nnz = (usize::BITS - rows.len().leading_zeros()) as usize;
@@ -494,7 +512,8 @@ mod tests {
     }
 
     /// A random node: matrix, samples, targets, weights and candidates, with
-    /// ties, negatives, explicit zeros and values that round to zero in f32.
+    /// ties, negatives, explicit zeros of both signs, and values that round
+    /// to zero or overflow to infinity in f32.
     #[allow(clippy::type_complexity)]
     fn random_case(
         rng: &mut crate::rng::DetRng,
@@ -513,7 +532,7 @@ mod tests {
         let n = 1 + draw(60);
         let m = 1 + draw(8);
         let palette = [
-            -2.0, -1.0, -0.5, -1e-50, 0.0, -0.0, 1e-50, 0.25, 1.0, 3.0, 7.5,
+            -1e39, -2.0, -1.0, -0.5, -1e-50, 0.0, -0.0, -0.0, 1e-50, 0.25, 1.0, 3.0, 7.5, 1e39,
         ];
         let density = draw(5); // 0..=4 out of 4
         let (mut rows, mut cols, mut vals) = (vec![], vec![], vec![]);
@@ -623,6 +642,52 @@ mod tests {
             found += usize::from(want.is_some());
         }
         assert!(found > 1000, "only {found} cases split");
+    }
+
+    #[test]
+    fn zero_block_threshold_keeps_its_last_sign() {
+        // [implicit 0, -0.0, +inf]: the boundary's midpoint is not finite, so
+        // the threshold falls back to the zero block's last value, -0.0
+        let x = FeatureMatrix::from_coo(3, 1, &[1, 2], &[0, 0], &[-0.0, 1e39]).unwrap();
+        let (codes, counts) = ([0usize, 0, 1], [2.0, 1.0]);
+        let totals = Totals::Class {
+            codes: &codes,
+            counts: &counts,
+        };
+        let weights = Weights {
+            w: None,
+            total: 3.0,
+        };
+        let imp = impurity_from_counts(&counts, 3.0, Criterion::Gini);
+        let args = (&[0usize, 1, 2][..], &[0usize][..]);
+        let want = best_split_reference(
+            &x,
+            args.0,
+            &totals,
+            &weights,
+            3.0,
+            imp,
+            Criterion::Gini,
+            args.1,
+            1,
+            0.0,
+        )
+        .unwrap();
+        let got = best_split(
+            &x,
+            args.0,
+            &totals,
+            &weights,
+            3.0,
+            imp,
+            Criterion::Gini,
+            args.1,
+            1,
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(want.threshold.to_bits(), (-0.0f64).to_bits());
+        assert_eq!(got.threshold.to_bits(), want.threshold.to_bits());
     }
 
     #[test]
