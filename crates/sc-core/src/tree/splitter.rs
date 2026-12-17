@@ -16,6 +16,7 @@
 use crate::data::FeatureMatrix;
 
 use super::criterion::{impurity_from_counts, variance};
+use super::grow::Weights;
 use super::params::Criterion;
 
 /// Per-sample target access plus the node's precomputed totals, so the scan can
@@ -65,6 +66,10 @@ pub(crate) fn gather_column_f32(x: &FeatureMatrix, feature: usize, samples: &[us
 
 /// Find the best split for a node over the given `candidate_features`.
 ///
+/// `w_node` is the node's total weight. Leaf sizes are checked by count against
+/// `min_samples_leaf` and by weight against `min_weight_leaf`; impurities and
+/// the decrease are weighted, scaled by the node's share of `weights.total`.
+///
 /// Returns `None` if no feature yields a valid split (every candidate is
 /// constant, or every partition violates the leaf-size / leaf-weight minimums).
 /// The returned `weighted_decrease` is *not* yet checked against
@@ -74,14 +79,15 @@ pub(crate) fn best_split(
     x: &FeatureMatrix,
     samples: &[usize],
     totals: &Totals,
+    weights: &Weights,
+    w_node: f64,
     node_impurity: f64,
     criterion: Criterion,
     candidate_features: &[usize],
     min_samples_leaf: usize,
     min_weight_leaf: f64,
-    n_total: f64,
 ) -> Option<BestSplit> {
-    let n_t = samples.len() as f64;
+    let n_t = samples.len();
     // Evaluate features in ascending index order so ties resolve to the lowest
     // feature index (then, within a feature, to the lowest threshold).
     let mut features = candidate_features.to_vec();
@@ -105,17 +111,20 @@ pub(crate) fn best_split(
             if i > 0 {
                 // Candidate boundary between the previous block and this one.
                 let prev = vals[order[i - 1]];
-                let n_left = i as f64;
-                let n_right = n_t - n_left;
-                if n_left >= min_samples_leaf as f64
-                    && n_right >= min_samples_leaf as f64
-                    && n_left >= min_weight_leaf
-                    && n_right >= min_weight_leaf
+                // unweighted, w_left counts the samples exactly, as the count did
+                let w_left = acc.left_weight();
+                let w_right = w_node - w_left;
+                if i >= min_samples_leaf
+                    && n_t - i >= min_samples_leaf
+                    && w_left >= min_weight_leaf
+                    && w_right >= min_weight_leaf
                 {
-                    let imp_left = acc.left_impurity(n_left, criterion);
-                    let imp_right = acc.right_impurity(n_right, criterion);
-                    let decrease = (n_t / n_total)
-                        * (node_impurity - (n_right / n_t) * imp_right - (n_left / n_t) * imp_left);
+                    let imp_left = acc.left_impurity(w_left, criterion);
+                    let imp_right = acc.right_impurity(w_right, criterion);
+                    let decrease = (w_node / weights.total)
+                        * (node_impurity
+                            - (w_right / w_node) * imp_right
+                            - (w_left / w_node) * imp_left);
                     let threshold = midpoint(prev, cur);
                     // Strict `>` keeps the earliest candidate on ties.
                     if best.as_ref().is_none_or(|b| decrease > b.weighted_decrease) {
@@ -130,7 +139,8 @@ pub(crate) fn best_split(
             // Absorb the whole equal-value block into the left side.
             let block_val = cur;
             while i < order.len() && vals[order[i]] == block_val {
-                acc.push(samples[order[i]]);
+                let s = samples[order[i]];
+                acc.push(s, weights.of(s));
                 i += 1;
             }
         }
@@ -157,6 +167,7 @@ enum Accumulator<'a> {
         codes: &'a [usize],
         total: &'a [f64],
         left: Vec<f64>,
+        left_weight: f64,
     },
     Reg {
         y: &'a [f64],
@@ -164,6 +175,7 @@ enum Accumulator<'a> {
         total_sumsq: f64,
         left_sum: f64,
         left_sumsq: f64,
+        left_weight: f64,
     },
 }
 
@@ -174,6 +186,7 @@ impl<'a> Accumulator<'a> {
                 codes,
                 total: counts,
                 left: vec![0.0; counts.len()],
+                left_weight: 0.0,
             },
             Totals::Reg { y, sum, sumsq } => Accumulator::Reg {
                 y,
@@ -181,23 +194,43 @@ impl<'a> Accumulator<'a> {
                 total_sumsq: sumsq,
                 left_sum: 0.0,
                 left_sumsq: 0.0,
+                left_weight: 0.0,
             },
         }
     }
 
-    /// Move one sample (weight 1) from the right side to the left side.
-    fn push(&mut self, sample: usize) {
+    /// Move one sample of weight `w` from the right side to the left side.
+    fn push(&mut self, sample: usize, w: f64) {
         match self {
-            Accumulator::Class { codes, left, .. } => left[codes[sample]] += 1.0,
+            Accumulator::Class {
+                codes,
+                left,
+                left_weight,
+                ..
+            } => {
+                left[codes[sample]] += w;
+                *left_weight += w;
+            }
             Accumulator::Reg {
                 y,
                 left_sum,
                 left_sumsq,
+                left_weight,
                 ..
             } => {
-                let v = y[sample];
-                *left_sum += v;
-                *left_sumsq += v * v;
+                // w * v is v exactly when w is 1, as in grow's node sums
+                let wv = w * y[sample];
+                *left_sum += wv;
+                *left_sumsq += wv * y[sample];
+                *left_weight += w;
+            }
+        }
+    }
+
+    fn left_weight(&self) -> f64 {
+        match self {
+            Accumulator::Class { left_weight, .. } | Accumulator::Reg { left_weight, .. } => {
+                *left_weight
             }
         }
     }
@@ -260,12 +293,16 @@ mod tests {
             &x,
             &[0, 1, 2, 3],
             &totals,
+            &Weights {
+                w: None,
+                total: 4.0,
+            },
+            4.0,
             node_imp,
             Criterion::Gini,
             &[0],
             1,
             0.0,
-            4.0,
         )
         .unwrap();
         assert_eq!(s.feature, 0);
@@ -287,12 +324,16 @@ mod tests {
             &x,
             &[0, 1, 2],
             &totals,
+            &Weights {
+                w: None,
+                total: 3.0
+            },
+            3.0,
             0.44,
             Criterion::Gini,
             &[0],
             1,
             0.0,
-            3.0
         )
         .is_none());
     }
@@ -313,12 +354,16 @@ mod tests {
             &x,
             &[0, 1, 2],
             &totals,
+            &Weights {
+                w: None,
+                total: 3.0,
+            },
+            3.0,
             node_imp,
             Criterion::Gini,
             &[0],
             1,
             0.0,
-            3.0,
         )
         .unwrap();
         // Threshold between -1 and 0 => midpoint -0.5.
