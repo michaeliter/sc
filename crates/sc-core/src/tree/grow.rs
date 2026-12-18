@@ -573,7 +573,8 @@ mod tests {
         .is_err());
     }
 
-    /// sklearn 1.8.0 `DecisionTreeClassifier(class_weight="balanced",
+    /// sklearn 1.4.2 (the oracle environment, THIRD_PARTY_LICENSES.md; 1.8.0 grows the
+    /// same tree) `DecisionTreeClassifier(class_weight="balanced",
     /// random_state=0)` on ten samples (six a, three b, one c, so weights 10/18,
     /// 10/9 and 10/3), chosen so no node has two splits within 1e-6 of each other
     /// and every feature is evaluated, which makes the tree determined. Same nodes,
